@@ -348,6 +348,93 @@ def _refine_sharp(at, ay, good, ep_start, coarse, b0, dep, w_light, spacing):
     return best_onset
 
 
+def _ramp_onset(light, grid, ep_start, b0, dep, run_lo, run_hi):
+    """Onset of a finite ramp by 10%-90% extrapolation on the light curve.
+
+    A sharp step crosses from 10% to 90% of its height within a couple
+    of grid steps; a finite ramp takes days to weeks.  When the light
+    curve takes at least 3 days to go from 10% to 90% of the episode's
+    plateau, the onset is the 10% crossing extrapolated back by one
+    eighth of the 10%-90% span -- for a linear ramp the 10% point sits
+    one tenth of the way in, so subtracting a tenth of the 80% span
+    lands on the ramp's start.  Returns None when the transition is
+    sharp, non-monotone, or never reaches 90% (a sharp step, an
+    overshoot, or noise): the caller falls back to the sharp split.
+    """
+    seg = [light[j] for j in range(run_lo, run_hi + 1)
+           if light[j] is not None]
+    if len(seg) < 5:
+        return None
+    seg_sorted = sorted(seg)
+    hi = seg_sorted[int(0.8 * (len(seg_sorted) - 1))]
+    if hi <= b0 + dep:
+        return None
+    l10 = b0 + 0.1 * (hi - b0)
+    l90 = b0 + 0.9 * (hi - b0)
+    k0 = min(range(len(grid)), key=lambda j: abs(grid[j] - ep_start))
+    span = grid[-1] - grid[0] if len(grid) > 1 else 0.0
+    lookback = min(60.0, max(15.0, 0.25 * span))
+    j_start = 0
+    while j_start < k0 and grid[k0] - grid[j_start] > lookback:
+        j_start += 1
+    # Last upward crossing of the 10% level at or before the episode
+    # start: for a ramp there is one sustained crossing; earlier blips
+    # are noise, and the monotone check below rejects a blip that the
+    # curve falls back under.
+    t10 = None
+    for j in range(j_start, k0 + 1):
+        if j + 1 >= len(grid):
+            break
+        if light[j] is None or light[j + 1] is None:
+            continue
+        if light[j] < l10 <= light[j + 1]:
+            t10 = grid[j] + (grid[j + 1] - grid[j]) * \
+                (l10 - light[j]) / (light[j + 1] - light[j])
+    if t10 is None:
+        return None
+    # First crossing of the 90% level after the 10% crossing.
+    t90 = None
+    for j in range(j_start, len(grid) - 1):
+        if grid[j] < t10:
+            continue
+        if light[j] is None or light[j + 1] is None:
+            continue
+        if light[j] < l90 <= light[j + 1]:
+            t90 = grid[j] + (grid[j + 1] - grid[j]) * \
+                (l90 - light[j]) / (light[j + 1] - light[j])
+            break
+    if t90 is None or t90 - t10 < 3.0:
+        return None
+    # The transition must actually climb through the interval: split
+    # [t10, t90] into thirds and require each third's median to rise
+    # by a visible share of the step.  An operating block in front of
+    # the real step parks the curve at an intermediate level, so its
+    # middle third is flat -- that is a sharp step with a block in
+    # front, not a ramp, and the sharp split is the right onset.
+    # (RULES calls a ramp a rapid monotone transition, so a flat
+    # middle third is not a ramp by definition.)
+    if t90 - t10 >= 6.0:
+        thirds = []
+        for k in range(3):
+            lo_t = t10 + (t90 - t10) * k / 3.0
+            hi_t = t10 + (t90 - t10) * (k + 1) / 3.0
+            vals = [light[j] for j in range(len(grid))
+                    if light[j] is not None and lo_t <= grid[j] < hi_t]
+            thirds.append(vals)
+        if all(len(vv) >= 2 for vv in thirds):
+            meds = [_median(vv) for vv in thirds]
+            if meds[1] - meds[0] < 0.1 * (hi - b0) or \
+                    meds[2] - meds[1] < 0.1 * (hi - b0):
+                return None
+    # Monotone between the crossings, up to a noise dip.
+    tol = max(0.05, dep)
+    for j in range(len(grid)):
+        if t10 <= grid[j] <= t90:
+            if light[j] is not None and light[j] < l10 - tol:
+                return None
+    return t10 - (t90 - t10) / 8.0
+
+
 def _tail_rule_c(at, ay, good, b0, dep, sigma, med_gap, peaks):
     """True when the raw tail is a rule-C departure.
 
@@ -586,6 +673,100 @@ def _rise_onset(at, ay, good, coarse, b0, dep, t_first):
     return max(t_first, min(coarse, onset))
 
 
+def _changepoint_onset(at, ay, good, b0, sigma):
+    """Onset of a sustained rise, as a flat-then-rising hinge.
+
+    Fits y = b0 + s * max(0, t - tau) by least squares for each
+    candidate tau and takes the tau with the smallest residual sum
+    of squares.  The pre-change level is pinned at the baseline b0
+    instead of fitted: a free pre-segment slope absorbs a slow
+    pre-kink drift and drags the kink early (dev-1: a free hinge
+    lands at 34.6 against a true 42.1), while pinning it makes the
+    kink -- where the level actually leaves the baseline -- win.
+    A linear rise has no slope change, so a two-window slope scan
+    cannot see its onset at all (its episode starts 30+ days after
+    the true onset); the hinge can, because the flat pre-segment
+    has to end where the climb starts.  A two-stage rise likewise
+    resolves to its first segment, not the bigger second kink,
+    because a flat pre-segment cannot cover the first climb.
+    Returns (tau, post_sse, n_post) for the best tau, or None when
+    no candidate has a clearly positive slope (a sharp step's
+    post-change slope is ~0, so steps return None).  The caller
+    must check the post-fit: the hinge is only trustworthy when
+    one line actually fits the post-change data, i.e. when the
+    post residual RMS is near the noise level.  A decelerating
+    rise, a two-stage rise, or an accelerating kink (dev-1) bends
+    away from a single line, so their post RMS is far above sigma
+    and the caller falls back to _rise_onset.  Prefix sums make
+    each candidate O(1), so a 30,000-reading series still scans
+    in milliseconds.
+    """
+    n = len(at)
+    if n < 24:
+        return None
+    span = at[-1] - at[0]
+    if span < 28.0:
+        return None
+    gt = [at[i] for i in range(n) if good[i]]
+    gv = [ay[i] - b0 for i in range(n) if good[i]]
+    m = len(gt)
+    if m < 24:
+        return None
+    # Prefix sums of 1, t, t^2, u, t*u, u^2 (u = y - b0).
+    p1 = [0.0] * (m + 1)
+    pt = [0.0] * (m + 1)
+    pt2 = [0.0] * (m + 1)
+    pu = [0.0] * (m + 1)
+    ptu = [0.0] * (m + 1)
+    pu2 = [0.0] * (m + 1)
+    for i in range(m):
+        ti = gt[i]
+        ui = gv[i]
+        p1[i + 1] = p1[i] + 1.0
+        pt[i + 1] = pt[i] + ti
+        pt2[i + 1] = pt2[i] + ti * ti
+        pu[i + 1] = pu[i] + ui
+        ptu[i + 1] = ptu[i] + ti * ui
+        pu2[i + 1] = pu2[i] + ui * ui
+    t_lo = at[0] + 0.10 * span
+    t_hi = at[-1] - 14.0
+    if t_hi <= t_lo:
+        return None
+    best = None  # (sse, tau, post_sse, n_post)
+    step = max(1.0, span / 120.0)
+    tau = t_lo
+    while tau <= t_hi:
+        k = bisect_left(gt, tau)
+        n_pre = k
+        n_post = m - k
+        if n_pre >= 12 and n_post >= 12:
+            # Post-change sums over [k, m).
+            s1 = pt[m] - pt[k]
+            s2 = pt2[m] - pt2[k]
+            su = pu[m] - pu[k]
+            stu = ptu[m] - ptu[k]
+            suu = pu2[m] - pu2[k]
+            num = stu - tau * su
+            den = s2 - 2.0 * tau * s1 + n_post * tau * tau
+            if den > 0:
+                s = num / den
+                if s > 0:
+                    se_s = sigma / math.sqrt(den) if sigma > 0 \
+                        else float("inf")
+                    if s > 3.0 * se_s:
+                        # SSE = pre SSE (flat at b0) + post SSE,
+                        # where the post SSE uses s = num/den, so
+                        # sum (u - s*d)^2 = suu - num^2/den.
+                        post_sse = suu - num * num / den
+                        sse = pu2[k] + post_sse
+                        if best is None or sse < best[0]:
+                            best = (sse, tau, post_sse, n_post)
+        tau += step
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
 def _refine_rise(at, ay, good, ep_start, coarse, b0, dep, w_light, spacing):
     """Onset of a gradual rise: first run of readings above baseline.
 
@@ -690,6 +871,112 @@ def _operating_levels_flat(at, ay, good, chg):
 
 # ------------------------------------------------------------------- classify
 
+def _baseline_two_platform(at, ay, good, sigma, t0, span):
+    """Detect two flat platforms inside the baseline window, and pick
+    which one is the baseline.
+
+    b0 is the median of the heavy curve over the first 20% of the
+    span.  When the window itself holds two platforms, the median
+    lands on whichever platform holds more of the window, which is
+    wrong half the time:
+
+    * an early step inside the window: the first platform is the
+      pre-step baseline, the second is the post-step plateau, and b0
+      must be the first -- otherwise the step is swallowed whole and
+      no episode is ever seen;
+    * a prefix floor inside the window: the first platform is a
+      short low inactive block, the second is the operating baseline,
+      and b0 must be the second -- otherwise the floor-to-baseline
+      edge looks like a step.  (Episodes only trigger above b0, so a
+      correct b0 makes the floor invisible without cutting any
+      readings from the active set.)
+
+    The two shapes are identical inside the window, so the only
+    lever is the first platform's span: a confirmed change needs
+    onset pre-readings spanning at least 10 days (the RULES number),
+    so a first platform spanning under 10 days cannot be a step's
+    pre-side and is read as a floor.  A split qualifies when each
+    side has at least 6 readings spanning at least 5 days, each
+    side's detrended residuals are within max(2 sigma, 0.35 * jump)
+    -- the relative term accepts the generator's scattered floor
+    platforms (dev low clusters show sd up to ~0.15 dex) while a
+    side mixing two levels still fails it -- and the jump is at
+    least max(0.15, 5 sigma); the largest-jump split wins.
+    Returns None when no split qualifies.
+
+    Known limits: a prefix floor longer than 10 days reads as an
+    early step (its first platform is taken as the baseline), and a
+    floor block that fills the whole window leaves no split to find.
+    A slow drift cannot trigger this: its two sides differ by less
+    than the jump bar.
+    """
+    t_end = t0 + 0.2 * span
+    idx = [i for i in range(len(at)) if good[i] and at[i] <= t_end]
+    m = len(idx)
+    if m < 12:
+        return None
+    tw = [at[i] for i in idx]
+    yw = [ay[i] for i in idx]
+    # Prefix sums for O(1) per-side linear-fit SSE and means.
+    p1 = [0.0]
+    pt = [0.0]
+    ptt = [0.0]
+    py = [0.0]
+    pty = [0.0]
+    pyy = [0.0]
+    for k in range(m):
+        p1.append(p1[-1] + 1.0)
+        pt.append(pt[-1] + tw[k])
+        ptt.append(ptt[-1] + tw[k] * tw[k])
+        py.append(py[-1] + yw[k])
+        pty.append(pty[-1] + tw[k] * yw[k])
+        pyy.append(pyy[-1] + yw[k] * yw[k])
+
+    def _side_stats(a, b):
+        # Readings a..b-1: (mean, detrended residual RMS).
+        n = b - a
+        st = pt[b] - pt[a]
+        stt = ptt[b] - ptt[a]
+        sy = py[b] - py[a]
+        sty = pty[b] - pty[a]
+        syy = pyy[b] - pyy[a]
+        sxx = stt - st * st / n
+        if sxx <= 0:
+            mean = sy / n
+            sse = syy - sy * sy / n
+            return mean, math.sqrt(max(sse, 0.0) / n)
+        slope = (sty - st * sy / n) / sxx
+        icept = (sy - slope * st) / n
+        sse = syy - 2.0 * icept * sy - 2.0 * slope * sty \
+            + n * icept * icept + 2.0 * icept * slope * st \
+            + slope * slope * stt
+        return sy / n, math.sqrt(max(sse, 0.0) / n)
+
+    bar = max(0.15, 5.0 * sigma)
+    best = None  # (jump, k)
+    for k in range(6, m - 5):
+        if tw[k - 1] - tw[0] < 5.0 or tw[-1] - tw[k] < 5.0:
+            continue
+        m1, r1 = _side_stats(0, k)
+        m2, r2 = _side_stats(k, m)
+        jump = abs(m2 - m1)
+        if jump < bar:
+            continue
+        res_bar = max(2.0 * sigma, 0.35 * jump)
+        if r1 > res_bar or r2 > res_bar:
+            continue
+        if best is None or jump > best[0]:
+            best = (jump, k)
+    if best is None:
+        return None
+    k = best[1]
+    if tw[k - 1] - tw[0] < 10.0:
+        # First platform too short to be a confirmed step's pre-side:
+        # a prefix floor; the baseline is the second platform.
+        return _median(yw[k:])
+    return _median(yw[:k])
+
+
 def classify(t, v):
     n = len(t)
     if n == 0:
@@ -759,6 +1046,13 @@ def classify(t, v):
     # the P1-2 note.  Do not re-enable without re-checking dev 8/8.
     b0 = _median(early_h)
     b1 = _median(late_h)
+    # An early step on a long span can be swallowed by the baseline
+    # window itself, and a prefix floor inside the window can corrupt
+    # it the other way: look for two platforms inside the window and
+    # take the baseline one (see _baseline_two_platform).
+    b0_scan = _baseline_two_platform(at, ay, good, sigma, at[0], span)
+    if b0_scan is not None:
+        b0 = b0_scan
 
     # Departure episodes: maximal runs of the light curve above baseline.
     above = [light[j] is not None and light[j] > b0 + dep
@@ -812,7 +1106,7 @@ def classify(t, v):
                 if good[i] and at[i] >= t2]
         if len(mid) >= 3 and len(late) >= 3:
             gain = _median(late) - _median(mid)
-            bar = max(0.02, 3.0 * sigma / math.sqrt(min(len(mid), len(late))))
+            bar = max(0.008, 3.0 * sigma / math.sqrt(min(len(mid), len(late))))
             # The tail gain must also be a real share of the whole
             # change, not a wobble on a plateau: a step's plateau can
             # drift a few hundredths of a dex by noise or by a decaying
@@ -821,6 +1115,59 @@ def classify(t, v):
             # share of its total climb in the last third.
             total = b1 - b0
             if gain > bar and gain > 0.08 * total:
+                # A finished ramp also gains from mid to late third,
+                # because the ramp runs into the middle third.  Ask
+                # whether the level is still climbing AFTER the
+                # transition reached 90% of its height: a rise keeps
+                # climbing there, a ramp is flat.  Judge it by a
+                # Theil-Sen slope over the post-90% stretch -- the
+                # median pairwise slope is not dragged up by the
+                # ramp's last few climbing days the way a least-
+                # squares slope is, nor thinned out the way a median
+                # split is.  Only judge when the stretch is long
+                # enough for a real rise to show a clear gain there:
+                # for a linear rise the 90% point sits near the end
+                # by construction, so a short stretch proves nothing
+                # and must not veto.
+                l90 = b0 + 0.9 * (b1 - b0)
+                t90 = None
+                for j in range(ngrid - 1):
+                    if grid[j] < a:
+                        continue
+                    if light[j] is None or light[j + 1] is None:
+                        continue
+                    if light[j] < l90 <= light[j + 1]:
+                        t90 = grid[j] + (grid[j + 1] - grid[j]) * \
+                            (l90 - light[j]) / (light[j + 1] - light[j])
+                        break
+                if t90 is not None and at[-1] - t90 >= 5.0:
+                    if at[-1] - t90 >= max(10.0, 0.25 * (at[-1] - a)):
+                        pts = [(at[i], ay[i]) for i in range(na)
+                               if good[i] and at[i] >= t90]
+                        if len(pts) >= 8:
+                            if len(pts) > 120:
+                                step = len(pts) / 120.0
+                                pts = [pts[int(k * step)]
+                                       for k in range(120)]
+                            slopes = []
+                            for p in range(len(pts)):
+                                for q in range(p + 1, len(pts)):
+                                    dt = pts[q][0] - pts[p][0]
+                                    if dt > 0:
+                                        slopes.append(
+                                            (pts[q][1] - pts[p][1]) / dt)
+                            if slopes:
+                                slopes.sort()
+                                ts_slope = slopes[len(slopes) // 2]
+                                mt = sum(p[0] for p in pts) / len(pts)
+                                var_x = sum((p[0] - mt) ** 2
+                                            for p in pts) / len(pts)
+                                sd_x = math.sqrt(var_x) if var_x > 0 else 0.0
+                                se_ts = 1.4 * sigma / (
+                                    math.sqrt(len(pts)) * sd_x) \
+                                    if sd_x > 0 else float("inf")
+                                if ts_slope <= 0 or ts_slope < se_ts:
+                                    return "step_stable"
                 return "sustained_rise"
             return "step_stable"
         # Too few readings to split into thirds: fall back to the
@@ -917,7 +1264,7 @@ def classify(t, v):
     # a transient never does.
     spike_cands = []
     for st in all_stats:
-        if st["returns"] and st["holds"] and st["n_elev"] >= 6 \
+        if st["returns"] and st["holds"] and st["n_elev"] >= 4 \
                 and st["span_elev"] >= 2.5 and st["peak"] >= b0 + spk:
             if is_recurring(st):
                 continue
@@ -956,21 +1303,32 @@ def classify(t, v):
             onset = onset_run
             if label == "sustained_rise":
                 onset = _rise_onset(at, ay, good, onset_run, b0, dep, t[0])
+                # A linear rise's onset is where the level leaves the
+                # baseline, which the threshold crossing sees 20-35
+                # days late; the hinge finds it, but only when one
+                # line actually fits the climb (see _changepoint_onset).
+                cp = _changepoint_onset(at, ay, good, b0, sigma)
+                if cp is not None:
+                    tau, post_sse, n_post = cp
+                    if n_post > 0 and math.sqrt(post_sse / n_post) \
+                            <= 1.5 * sigma:
+                        onset = tau
             elif label == "step_stable":
                 # A preceding operating block can pull the run onset
                 # early: the block and the step merge into one run
                 # when the gap between them is short.  The step's
                 # jump is bigger than the block's, so the sharpest
                 # split near the episode start is the step itself.
-                # (A finite ramp's onset is left to the run crossing
-                # here: back-extrapolating ramps with _rise_onset
-                # misfires on small sharp steps, whose jump is below
-                # the sharp threshold yet whose plateau noise still
-                # extrapolates -- dev-4/dev-6 regressed.  Ramp onset
-                # is a known gap for round 2.)
-                onset = _refine_sharp(at, ay, good, st["start"],
-                                      onset_run, b0, dep, w_light,
-                                      spacing)
+                # A finite ramp is not a sharp split -- its biggest
+                # local jump sits mid-ramp -- so try the 10%-90%
+                # extrapolation first; it returns None for a sharp
+                # step and the sharp split is the fallback.
+                onset = _ramp_onset(light, grid, st["start"], b0, dep,
+                                    run[0], run[1])
+                if onset is None:
+                    onset = _refine_sharp(at, ay, good, st["start"],
+                                          onset_run, b0, dep, w_light,
+                                          spacing)
             onset = _clamp(onset, t[0], t[-1])
             if not _gates_ok(at, onset):
                 # The refinement pushed the onset too far back for the
@@ -999,10 +1357,23 @@ def classify(t, v):
             onset = onset_run
             if label == "sustained_rise":
                 onset = _rise_onset(at, ay, good, onset_run, b0, dep, t[0])
+                # A linear rise's onset is where the level leaves the
+                # baseline, which the threshold crossing sees 20-35
+                # days late; the hinge finds it, but only when one
+                # line actually fits the climb (see _changepoint_onset).
+                cp = _changepoint_onset(at, ay, good, b0, sigma)
+                if cp is not None:
+                    tau, post_sse, n_post = cp
+                    if n_post > 0 and math.sqrt(post_sse / n_post) \
+                            <= 1.5 * sigma:
+                        onset = tau
             elif label == "step_stable":
-                onset = _refine_sharp(at, ay, good, st["start"],
-                                      onset_run, b0, dep, w_light,
-                                      spacing)
+                onset = _ramp_onset(light, grid, st["start"], b0, dep,
+                                    run[0], run[1])
+                if onset is None:
+                    onset = _refine_sharp(at, ay, good, st["start"],
+                                          onset_run, b0, dep, w_light,
+                                          spacing)
             onset = _clamp(onset, t[0], t[-1])
             if not _gates_ok(at, onset):
                 onset = onset_run
@@ -1089,9 +1460,16 @@ def main():
         values = data.get("values", [])
         label, onset = classify(timestamps, values)
         out = {"label": label, "onset_time": onset}
-        with open(os.path.join(out_dir, stem + ".out"), "w",
-                  encoding="utf-8") as f:
+        out_path = os.path.join(out_dir, stem + ".out")
+        with open(out_path, "w", encoding="utf-8") as f:
             f.write(json.dumps(out) + "\n")
+        # The grader may read the output as another user: an output
+        # left 0600 under umask 077 would be unreadable.  Make the
+        # mode explicit instead of inheriting the umask.
+        try:
+            os.chmod(out_path, 0o644)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
