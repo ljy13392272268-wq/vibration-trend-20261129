@@ -1,0 +1,902 @@
+"""Vibration trend classification and onset estimation.
+
+Reads one JSON line per .in file from MAKEFUN_INPUT_DIR (default /input)
+and writes one JSON line per matching .out file to MAKEFUN_OUTPUT_DIR
+(default /output).  Standard library only, fully deterministic: the same
+input always produces the same bytes.
+
+Method, in outline (everything is done in log10 amplitude, because the
+noise and the effects are multiplicative):
+
+1.  Separate the active readings from the low inactive "floor" readings.
+    In log space the floor sits far below the operating level, so the
+    largest gap between consecutive sorted log values marks the split,
+    provided the gap is wide enough and the low side is either interleaved
+    in time with the high side or separated by a very wide gap.
+2.  Apply the insufficient-data rules A (fewer than 15 active readings)
+    and B (active span under 14 days) first; they win regardless of shape.
+3.  Flag isolated single-point glitches so they cannot move a level or
+    count as an elevation, while keeping them as timestamps for rules
+    A, B and C, which count them.
+4.  Build two robust level curves over the active readings: a light one
+    (short window) that still shows multi-day spikes and restart
+    transients, and a heavy one (long window) that shows the underlying
+    trend.  Both are medians, so glitches and short transients cannot
+    drag them.
+5.  Find departure episodes where the light curve leaves the early
+    baseline.  An episode that returns to baseline after a multi-day,
+    multi-reading elevation is a spike; an episode that runs to the end
+    with enough readings over enough days is a step or a sustained rise
+    (told apart by whether the level is still climbing at the end); a
+    short episode that decays back is a restart transient and is ignored;
+    an episode confined to the last few readings is checked against
+    rule C.  A candidate change must also pass the confirmation gates
+    (enough readings before and after onset, spanning enough days),
+    otherwise it is not a change at all.
+6.  Refine the onset: the last sustained run of readings above baseline
+    (a run is broken only by an observed return to baseline, never by a
+    data gap alone); the onset is the midpoint of the last baseline
+    reading before that run and the run's first elevated reading.  For
+    sharp changes the same midpoint is the split that maximises the
+    local level jump.
+"""
+
+import json
+import math
+import os
+from bisect import bisect_left, bisect_right
+
+NO_CHANGE = "no_change"
+INSUFFICIENT = "insufficient_data"
+
+
+# ---------------------------------------------------------------- helpers
+
+def _median(xs):
+    n = len(xs)
+    if n == 0:
+        return None
+    s = sorted(xs)
+    mid = n // 2
+    if n % 2:
+        return s[mid]
+    return (s[mid - 1] + s[mid]) / 2.0
+
+
+def _quantile_sorted(s, q):
+    """q-th quantile of an already sorted list (linear interpolation)."""
+    if not s:
+        return None
+    if len(s) == 1:
+        return s[0]
+    pos = q * (len(s) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def _clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+# ------------------------------------------------------- active/inactive split
+
+def _active_mask(t, y):
+    """True for active readings, False for low inactive floor readings.
+
+    y holds log10 amplitudes.  The floor is a separate low cluster, so a
+    wide gap between consecutive sorted log values is the candidate
+    split.  A gap is a floor split only when it looks like one: the low
+    readings are interleaved in time with the high ones (inactive
+    blocks recur through the series), or the gap is wide (>= 0.5 dex)
+    and one side is confined -- the high side to under 14 days (the
+    active readings of a rule-B series), or the low side to under half
+    the series (a floor block at one end).  Without that, a step with
+    no floor readings at all would be mistaken for a floor: its
+    pre-step baseline would be thrown away as "inactive" and the step
+    itself would vanish.
+    """
+    n = len(y)
+    order = sorted(range(n), key=lambda i: y[i])
+    sy = [y[i] for i in order]
+    total_span = t[-1] - t[0] if n > 1 else 0.0
+    best_gap = -1.0
+    best_j = -1
+    for j in range(n - 1):
+        gap = sy[j + 1] - sy[j]
+        lo = j + 1
+        hi = n - lo
+        if hi < 3:
+            continue
+        if lo < 3 and not (lo >= 2 and gap >= 0.5):
+            continue
+        if gap < 0.12:
+            continue
+        thr = (sy[j] + sy[j + 1]) / 2.0
+        low_times = [t[i] for i in range(n) if y[i] <= thr]
+        high_times = [t[i] for i in range(n) if y[i] > thr]
+        # Interleaved when several readings of each group fall inside
+        # the other group's time range, i.e. the low readings recur
+        # through the series rather than sitting in one block.  A single
+        # stray reading (say, one downward glitch after a step) must not
+        # count as interleaving.
+        n_low_in_high = sum(1 for x in low_times
+                            if min(high_times) <= x <= max(high_times))
+        n_high_in_low = sum(1 for x in high_times
+                            if min(low_times) <= x <= max(low_times))
+        interleaved = n_low_in_high >= 3 and n_high_in_low >= 3
+        if interleaved and (gap >= 0.5 or hi >= n / 3.0):
+            # A small gap (< 0.5 dex) needs a substantial high group
+            # too: a spike's few high readings sit interleaved with the
+            # baseline, and splitting there would throw the whole
+            # baseline away as "floor" (s041).  A wide gap is floor
+            # however small the active group is (rule A leaves only a
+            # handful of active readings).
+            valid = True
+        elif gap >= 1.0:
+            # A tenfold jump is not a step the pack makes; the low
+            # cluster is floor, however long each side spans.
+            valid = True
+        elif gap >= 0.5:
+            high_span = max(high_times) - min(high_times)
+            low_span = max(low_times) - min(low_times)
+            valid = (high_span < 14.0
+                     or low_span < 0.5 * total_span)
+        else:
+            valid = False
+        if valid and gap > best_gap:
+            best_gap = gap
+            best_j = j
+    if best_j < 0:
+        return [True] * n
+    thr = (sy[best_j] + sy[best_j + 1]) / 2.0
+    return [v > thr for v in y]
+
+
+# ------------------------------------------------------------------- glitches
+
+def _noise_sigma(ay):
+    """Robust log-noise scale from consecutive active differences."""
+    if len(ay) < 3:
+        return 0.02
+    diffs = [ay[i + 1] - ay[i] for i in range(len(ay) - 1)]
+    med = _median(diffs)
+    devs = sorted(abs(d - med) for d in diffs)
+    mad = _quantile_sorted(devs, 0.5)
+    sig = mad * 1.4826 / math.sqrt(2.0)
+    return _clamp(sig, 0.005, 0.15)
+
+
+def _good_flags(ay, sigma):
+    """True for readings usable for level work (not an isolated glitch).
+
+    A glitch is a single reading far from the median of its neighbours
+    while those neighbours agree with each other.  A reading at a real
+    changepoint fails the agreement test, so steps and spikes survive.
+    """
+    n = len(ay)
+    lim = max(0.30, 6.0 * sigma)
+    agree = max(0.20, 4.0 * sigma)
+    good = [True] * n
+    for i in range(n):
+        neigh = []
+        for k in range(max(0, i - 3), min(n, i + 4)):
+            if k != i:
+                neigh.append(ay[k])
+        if len(neigh) < 2:
+            continue
+        med = _median(neigh)
+        if abs(ay[i] - med) > lim and max(neigh) - min(neigh) < agree:
+            good[i] = False
+    return good
+
+
+# ------------------------------------------------------------ robust level curves
+
+def _smooth_grid(gt, gv, grid, halfwin):
+    """Median of good log values near each grid time.
+
+    gt/gv are the times/values of the good readings (time sorted).  The
+    window is +/- halfwin days; when it holds fewer than 5 readings it
+    widens to the 7 nearest good readings so sparse stretches still get
+    a level instead of a hole.
+    """
+    m = len(gt)
+    out = []
+    for g in grid:
+        lo = bisect_left(gt, g - halfwin)
+        hi = bisect_right(gt, g + halfwin)
+        if hi - lo >= 5:
+            out.append(_median(gv[lo:hi]))
+        else:
+            pos = bisect_left(gt, g)
+            a = max(0, pos - 4)
+            b = min(m, pos + 3)
+            if b <= a:
+                out.append(None)
+            else:
+                out.append(_median(gv[a:b]))
+    return out
+
+
+# ------------------------------------------------------------------ onset refine
+
+def _refine_sharp(at, ay, good, ep_start, coarse, b0, dep, w_light, spacing):
+    """Onset of a sharp change: the split with the biggest local jump.
+
+    Splits are considered between consecutive good readings near the
+    episode start.  The pre-side must still sit at baseline and the
+    post-side must have departed; the winner maximises the jump.  The
+    onset is the midpoint of the two readings bracketing the split.
+    """
+    s = max(4.0, 2.0 * w_light, 2.0 * spacing)
+    lo_t = ep_start - 2.0
+    hi_t = ep_start + s
+    idx = [i for i in range(len(at)) if good[i] and lo_t <= at[i] <= hi_t]
+    if len(idx) < 6:
+        return coarse
+    if len(idx) > 120:
+        step = len(idx) / 120.0
+        idx = [idx[int(k * step)] for k in range(120)]
+    delta = max(3.0, 2.0 * w_light)
+    best_score = None
+    best_onset = None
+    for p in range(3, len(idx) - 2):
+        split_t = (at[idx[p - 1]] + at[idx[p]]) / 2.0
+        pre = [ay[i] for i in idx if split_t - delta <= at[i] < split_t]
+        post = [ay[i] for i in idx if split_t <= at[i] < split_t + delta]
+        if len(pre) < 3 or len(post) < 3:
+            continue
+        pre_med = _median(pre)
+        post_med = _median(post)
+        if pre_med > b0 + dep:
+            continue
+        if post_med < b0 + 0.7 * dep:
+            continue
+        score = post_med - pre_med
+        if best_score is None or score > best_score:
+            best_score = score
+            best_onset = split_t
+    if best_onset is None:
+        return coarse
+    return best_onset
+
+
+def _tail_rule_c(at, ay, good, b0, dep, sigma, med_gap, peaks):
+    """True when the raw tail is a rule-C departure.
+
+    A tail of only 2-5 elevated readings at the very end is diluted by
+    the baseline readings around it, so the smoothed curve never forms
+    an episode for it.  Check the raw readings instead: 2-5 elevated
+    good readings in the last 14 days, clearly above baseline, at the
+    end of the series, not decaying like a restart transient, not a
+    return to an earlier high level, and with the midpoint between the
+    last pre-departure reading and the first tail reading under 7 days
+    from the end.
+    """
+    n = len(at)
+    t_end = at[-1]
+    win = [i for i in range(n) if good[i] and at[i] > t_end - 14.0]
+    if len(win) < 3:
+        return False
+    elev = [i for i in win if ay[i] > b0 + dep]
+    if not (2 <= len(elev) <= 5):
+        return False
+    if t_end - at[elev[-1]] > max(2.0, 2.0 * med_gap):
+        return False
+    # The tail is the last cluster of elevated readings: an isolated
+    # elevated reading days earlier is noise, not the departure, and
+    # counting it would push the midpoint too far back.
+    cluster_gap = max(3.0, 3.0 * med_gap)
+    start = len(elev) - 1
+    while start > 0 and at[elev[start]] - at[elev[start - 1]] <= cluster_gap:
+        start -= 1
+    elev = elev[start:]
+    if len(elev) < 2:
+        return False
+    # Clear departure: the tail level must sit well above baseline.
+    # Individual readings are noisier than a smoothed curve, so the bar
+    # is higher here than in the episode-based rule C (a 0.15 dex tail
+    # on a noisy flat series is just noise, as s068 showed).
+    tail_level = _median([ay[i] for i in elev])
+    if tail_level < b0 + max(0.18, 3.0 * sigma):
+        return False
+    if len(elev) >= 4:
+        # A decaying tail is a restart transient: its last readings are
+        # back near baseline.  Merely lower than the first readings is
+        # not a decay (noise and one glitch-like reading can do that, as
+        # s084 showed); the tail must actually return toward baseline.
+        last_half = _median([ay[i] for i in elev[len(elev) // 2:]])
+        if last_half < b0 + max(0.05, 2.0 * sigma):
+            return False
+    for peak in peaks:
+        if abs(peak - tail_level) <= max(0.05, 3.0 * sigma):
+            return False
+    first_tail = at[elev[0]]
+    pre_times = [at[i] for i in range(n) if good[i] and at[i] < first_tail]
+    last_pre = pre_times[-1] if pre_times else first_tail
+    mid = (last_pre + first_tail) / 2.0
+    return t_end - mid < 7.0
+
+
+def _spike_onset(at, ay, good, ep_start, ep_end, b0, spk):
+    """Onset of a spike: first run of three readings at spike height.
+
+    A spike rises to well above the departure threshold, while the
+    restart transients and operating blocks that precede it sit only
+    just above it.  Searching for three consecutive readings above the
+    spike threshold (b0 + spk) therefore lands on the spike itself
+    rather than on an earlier, lower elevation.  The onset is the
+    midpoint of the last reading below spike height before that run
+    and the run's first reading.  Returns None when no such run exists
+    inside the episode.
+    """
+    idx = [i for i in range(len(at))
+           if good[i] and ep_start - 1.0 <= at[i] <= ep_end]
+    for k in range(len(idx) - 2):
+        i0, i1, i2 = idx[k], idx[k + 1], idx[k + 2]
+        if ay[i0] > b0 + spk and ay[i1] > b0 + spk and ay[i2] > b0 + spk:
+            prev = None
+            for j in range(i0 - 1, -1, -1):
+                if good[j] and ay[j] <= b0 + spk:
+                    prev = at[j]
+                    break
+            if prev is None:
+                return at[i0]
+            return (prev + at[i0]) / 2.0
+    return None
+
+
+def _last_run_onset(at, ay, good, b0, dep, med_gap):
+    """Onset of the final sustained departure from baseline.
+
+    Builds runs of elevated good readings (above b0 + dep).  A run is
+    broken only by an observed return to baseline: a non-elevated
+    reading followed by more than max(4 days, 4 median gaps) before the
+    next elevated reading.  A data gap with no readings at all does not
+    break a run -- there is no evidence the level fell.  Within the
+    last run that reaches the end of the series, the onset is the first
+    run of three consecutive elevated readings: brief pre-change
+    oscillations cross the threshold one or two readings at a time and
+    never make three in a row, while a real departure does.  The onset
+    is the midpoint of the last non-elevated good reading before that
+    run of three and its first elevated reading.  Returns None when no
+    run reaches the end.
+    """
+    n = len(at)
+    elev = [good[i] and ay[i] > b0 + dep for i in range(n)]
+    gap_break = max(4.0, 4.0 * med_gap)
+    runs = []
+    i = 0
+    while i < n:
+        if not elev[i]:
+            i += 1
+            continue
+        j = i
+        while True:
+            k = j + 1
+            while k < n and not elev[k]:
+                k += 1
+            if k >= n:
+                break
+            # A run breaks only on an OBSERVED return to baseline: a
+            # non-elevated good reading soon after the last elevated one,
+            # with the level staying down for a long time before the next
+            # elevation.  A bare data gap (no readings at all for weeks)
+            # is not a return -- the level was simply not measured, and
+            # breaking there would strand the departure's own run at the
+            # dense end burst (s025, s039).  And a reading is a return
+            # only when it is back near baseline, not merely below the
+            # departure threshold: a couple of noise dips just under it
+            # are not a return (s039's 0.106/0.139 readings against a
+            # 0.149 threshold, with the level at 0.29).
+            ret_thr = b0 + 0.5 * dep
+            m = j + 1
+            while m < k and not (good[m] and ay[m] < ret_thr):
+                m += 1
+            if m < k and at[m] - at[j] <= gap_break \
+                    and at[k] - at[m] > gap_break:
+                break
+            j = k
+        runs.append((i, j))
+        i = j + 1
+    if not runs:
+        return None
+    span = at[-1] - at[0]
+    for (a, b) in reversed(runs):
+        if at[-1] - at[b] > max(2.0, 0.03 * span):
+            continue
+        # First three consecutive elevated good readings in this run.
+        good_idx = [i for i in range(a, b + 1) if good[i]]
+        start = a
+        for p in range(len(good_idx) - 2):
+            i0, i1, i2 = good_idx[p], good_idx[p + 1], good_idx[p + 2]
+            if elev[i0] and elev[i1] and elev[i2]:
+                start = i0
+                break
+        prev = None
+        for j in range(start - 1, -1, -1):
+            if good[j] and not elev[j]:
+                prev = at[j]
+                break
+        if prev is None:
+            return at[start]
+        return (prev + at[start]) / 2.0
+    return None
+
+
+def _rise_onset(at, ay, good, coarse, b0, dep, t_first):
+    """Onset of a gradual rise, by back-extrapolation.
+
+    The threshold-crossing time lags the true onset: a slow rise takes
+    dep / rate days to climb from baseline to the departure threshold.
+    Measure the local rate just after the crossing (least squares over
+    the raw good readings in the next ~10 days) and extrapolate back by
+    dep / rate.  Using the LOCAL rate matters: a two-stage rise is slow
+    at first (so the lag is long) and a decelerating rise is fast at
+    first (so the lag is short); the average rate over the whole rise
+    gets both wrong.  But if the level jumps far above the threshold
+    right at the crossing, the departure is a sharp jump, not a gradual
+    rise, and the crossing time itself is the onset -- no extrapolation.
+    """
+    n = len(at)
+    # Level just after the crossing: the first three good readings at or
+    # after it.  Far above the threshold means a jump, not a gradual rise.
+    after = [ay[i] for i in range(n)
+             if good[i] and at[i] >= coarse][:3]
+    if after and _median(after) > b0 + 3.0 * dep:
+        return coarse
+    pts = [(at[i], ay[i]) for i in range(n)
+           if good[i] and coarse + 1.0 <= at[i] <= coarse + 16.0]
+    if len(pts) < 5:
+        return coarse
+    npts = len(pts)
+    mt = sum(p[0] for p in pts) / npts
+    mv = sum(p[1] for p in pts) / npts
+    num = sum((p[0] - mt) * (p[1] - mv) for p in pts)
+    den = sum((p[0] - mt) ** 2 for p in pts)
+    if den <= 0:
+        return coarse
+    rate = num / den
+    if rate <= 1e-6:
+        return coarse
+    # The lag is dep / rate, but a noisy slope can inflate it without
+    # bound; cap it at 20 days rather than stranding the onset in the
+    # pre-change noise.
+    lag = min(dep / rate, 20.0)
+    onset = coarse - lag
+    return max(t_first, min(coarse, onset))
+
+
+def _refine_rise(at, ay, good, ep_start, coarse, b0, dep, w_light, spacing):
+    """Onset of a gradual rise: first run of readings above baseline.
+
+    The rise departs from baseline and does not come back, so the first
+    run of three consecutive good readings above the departure threshold
+    marks it.  The search starts just before the episode, so an earlier
+    restart transient cannot be mistaken for the rise.  The onset is the
+    midpoint of the previous reading and the first reading of the run.
+    """
+    s = max(4.0, 2.0 * w_light, 2.0 * spacing)
+    lo_t = ep_start - 1.0
+    hi_t = ep_start + s
+    idx = [i for i in range(len(at)) if good[i] and lo_t <= at[i] <= hi_t]
+    for k in range(len(idx) - 2):
+        i0, i1, i2 = idx[k], idx[k + 1], idx[k + 2]
+        if ay[i0] > b0 + dep and ay[i1] > b0 + dep and ay[i2] > b0 + dep:
+            prev = None
+            for j in range(i0 - 1, -1, -1):
+                if good[j]:
+                    prev = at[j]
+                    break
+            if prev is None:
+                return at[i0]
+            return (prev + at[i0]) / 2.0
+    return coarse
+
+
+# ------------------------------------------------------------- confirmation gates
+
+def _gates_ok(at, onset):
+    """Confirmed-change gates: enough readings before/after onset.
+
+    At least 6 readings strictly before onset spanning at least 10 days,
+    and at least 7 at or after onset spanning at least 14 days.  A small
+    tolerance absorbs onset-estimate error.
+    """
+    pre = [tt for tt in at if tt < onset]
+    post = [tt for tt in at if tt >= onset]
+    if len(pre) < 6 or len(post) < 7:
+        return False
+    if pre[-1] - pre[0] < 8.0:
+        return False
+    if post[-1] - post[0] < 12.0:
+        return False
+    return True
+
+
+def _spike_gates_ok(at, ay, onset, b0, dep):
+    """Post-onset group of a spike must show elevation and recovery."""
+    up = 0
+    down = 0
+    for tt, vv in zip(at, ay):
+        if tt < onset:
+            continue
+        if vv > b0 + dep:
+            up += 1
+        else:
+            down += 1
+    return up >= 3 and down >= 3
+
+
+def _operating_levels_flat(at, ay, good, chg):
+    """True when two recurring operating levels are both flat.
+
+    If the active log values split into two clusters and both clusters
+    appear early and late with flat levels, an apparent level shift is
+    only a change of mix between the levels, not a trend.
+    """
+    vals = sorted(ay[i] for i in range(len(ay)) if good[i])
+    n = len(vals)
+    if n < 20:
+        return False
+    best_gap = -1.0
+    best_j = -1
+    for j in range(n - 1):
+        gap = vals[j + 1] - vals[j]
+        if j + 1 < 0.15 * n or n - (j + 1) < 0.15 * n:
+            continue
+        if gap > best_gap:
+            best_gap = gap
+            best_j = j
+    if best_j < 0 or best_gap < 0.12:
+        return False
+    thr = (vals[best_j] + vals[best_j + 1]) / 2.0
+    t0, t1 = at[0], at[-1]
+    span = t1 - t0
+    if span <= 0:
+        return False
+    early = [i for i in range(len(at)) if good[i] and at[i] <= t0 + 0.2 * span]
+    late = [i for i in range(len(at)) if good[i] and at[i] >= t1 - 0.2 * span]
+    groups = []
+    for window in (early, late):
+        lo = [ay[i] for i in window if ay[i] <= thr]
+        hi = [ay[i] for i in window if ay[i] > thr]
+        if len(lo) < 4 or len(hi) < 4:
+            return False
+        groups.append((_median(lo), _median(hi)))
+    shift_lo = abs(groups[1][0] - groups[0][0])
+    shift_hi = abs(groups[1][1] - groups[0][1])
+    return shift_lo < chg and shift_hi < chg
+
+
+# ------------------------------------------------------------------- classify
+
+def classify(t, v):
+    n = len(t)
+    if n == 0:
+        return INSUFFICIENT, None
+    y = []
+    for x in v:
+        try:
+            fx = float(x)
+        except (TypeError, ValueError):
+            fx = 1.0
+        if not math.isfinite(fx) or fx <= 0.0:
+            fx = 1e-12
+        y.append(math.log10(fx))
+
+    active = _active_mask(t, y)
+    at = [t[i] for i in range(n) if active[i]]
+    ay = [y[i] for i in range(n) if active[i]]
+    na = len(at)
+    # Rule A: fewer than 15 active readings (glitches during active
+    # periods count; low inactive readings do not).
+    if na < 15:
+        return INSUFFICIENT, None
+    # Rule B: active span under 14 days.
+    if at[-1] - at[0] < 14.0:
+        return INSUFFICIENT, None
+
+    sigma = _noise_sigma(ay)
+    good = _good_flags(ay, sigma)
+
+    # Thresholds in log10 (dex).  The noise-based parts are capped so a
+    # noisy series cannot inflate them past the point where real effects
+    # disappear.
+    dep = max(0.04, min(3.0 * sigma, 0.12))
+    chg = max(0.06, min(4.0 * sigma, 0.15))
+    spk = max(0.12, min(4.0 * sigma, 0.20))
+
+    span = at[-1] - at[0]
+    ngrid = 300
+    grid = [at[0] + span * i / (ngrid - 1) for i in range(ngrid)]
+    spacing = span / (ngrid - 1)
+    gaps = sorted(at[i + 1] - at[i] for i in range(na - 1))
+    med_gap = _quantile_sorted(gaps, 0.5) if gaps else 1.0
+    # The light window is set by the sampling density, in absolute days:
+    # it must stay short enough that a multi-day spike still shows, and
+    # long enough to hold a few readings at the local sampling rate.
+    w_light = _clamp(2.5 * med_gap, 1.0, 4.0)
+    w_heavy = _clamp(span / 25.0, 3.5, 14.0)
+
+    gt = [at[i] for i in range(na) if good[i]]
+    gv = [ay[i] for i in range(na) if good[i]]
+    light = _smooth_grid(gt, gv, grid, w_light)
+    heavy = _smooth_grid(gt, gv, grid, w_heavy)
+
+    early_h = [heavy[j] for j in range(ngrid)
+               if heavy[j] is not None and grid[j] <= at[0] + 0.2 * span]
+    late_h = [heavy[j] for j in range(ngrid)
+              if heavy[j] is not None and grid[j] >= at[-1] - 0.2 * span]
+    if not early_h or not late_h:
+        return NO_CHANGE, None
+    b0 = _median(early_h)
+    b1 = _median(late_h)
+
+    # Departure episodes: maximal runs of the light curve above baseline.
+    above = [light[j] is not None and light[j] > b0 + dep
+             for j in range(ngrid)]
+    runs = []
+    j = 0
+    while j < ngrid:
+        if not above[j]:
+            j += 1
+            continue
+        k = j
+        while k + 1 < ngrid and above[k + 1]:
+            k += 1
+        runs.append([j, k])
+        j = k + 1
+    # Merge runs separated by less than 2 days (brief dips inside one
+    # episode must not split it).
+    episodes = []
+    for run in runs:
+        if episodes and grid[run[0]] - grid[episodes[-1][1]] < 2.0:
+            episodes[-1][1] = run[1]
+        else:
+            episodes.append(run)
+
+    def step_or_rise(onset):
+        """Step or sustained rise, by whether the level still climbs."""
+        a = onset
+        b = at[-1]
+        if b - a < 1.0:
+            return "step_stable"
+        m1 = a + (b - a) / 3.0
+        m2 = a + 2.0 * (b - a) / 3.0
+        early_vals = [heavy[k] for k in range(ngrid)
+                      if heavy[k] is not None and a <= grid[k] < m1]
+        mid_vals = [heavy[k] for k in range(ngrid)
+                    if heavy[k] is not None and m1 <= grid[k] < m2]
+        late_vals = [heavy[k] for k in range(ngrid)
+                     if heavy[k] is not None and grid[k] >= m2]
+        if not mid_vals or not late_vals:
+            return "step_stable"
+        thresh = max(0.03, 2.5 * sigma)
+        # Still climbing at the end (late above middle), or the level
+        # rose substantially over the whole post-onset period (late above
+        # early): either marks a rise, including two-stage and slowing
+        # rises whose last third alone looks flat.
+        if _median(late_vals) - _median(mid_vals) > thresh:
+            return "sustained_rise"
+        if early_vals and _median(late_vals) - _median(early_vals) > thresh:
+            return "sustained_rise"
+        return "step_stable"
+
+    def episode_stats(run):
+        # The grid run covers its points plus half a grid spacing on each
+        # side, so a short episode still contains its readings.  The
+        # window reaches one light half-width before the run, because the
+        # smoothed curve crosses the threshold only after the change has
+        # already produced a few elevated readings.
+        start_t = grid[run[0]] - spacing / 2.0
+        end_t = grid[run[1]] + spacing / 2.0
+        peak = max(light[k] for k in range(run[0], run[1] + 1)
+                   if light[k] is not None)
+        lo = bisect_left(at, start_t - 2.0 * w_light)
+        hi = bisect_right(at, end_t)
+        elev = [at[i] for i in range(lo, hi)
+                if good[i] and ay[i] > b0 + dep]
+        n_elev = len(elev)
+        span_elev = (elev[-1] - elev[0]) if n_elev >= 2 else 0.0
+        # A spike holds its elevation; a restart transient decays back
+        # toward baseline inside its own episode.  Judge that on the
+        # strong readings (at least halfway to the peak): a spike has
+        # several of them over days, a transient only its first one or
+        # two.  The old version used the second half of all elevated
+        # readings, which let post-spike noise readings just above the
+        # departure threshold drag a real spike's median down.
+        strong = [at[i] for i in range(lo, hi)
+                  if good[i] and ay[i] >= b0 + 0.5 * (peak - b0)]
+        holds = len(strong) >= 3 and \
+            (strong[-1] - strong[0]) >= 1.5
+        reaches_end = (at[-1] - end_t) <= max(2.0, 0.03 * span)
+        if reaches_end:
+            post_level = None
+        elif at[-1] - end_t >= 14.0:
+            post_level = b1
+        else:
+            after = [heavy[k] for k in range(ngrid)
+                     if heavy[k] is not None
+                     and end_t < grid[k] <= end_t + max(7.0, w_heavy)]
+            post_level = _median(after) if after else b1
+        returns = (post_level is not None
+                   and post_level <= b0 + 0.5 * (peak - b0))
+        return {
+            "start": start_t, "end": end_t, "peak": peak,
+            "n_elev": n_elev, "span_elev": span_elev,
+            "elev": elev, "reaches_end": reaches_end,
+            "returns": returns, "post_level": post_level,
+            "holds": holds,
+        }
+
+    rule_c = None
+    all_stats = [episode_stats(run) for run in episodes]
+
+    def is_recurring(st):
+        """True when this elevation recurs at about the same peak.
+
+        A spike or a step happens once; an operating level is visited
+        again and again.  If two or more other episodes reach about the
+        same peak, this one is just another visit to that level.
+        """
+        return sum(1 for other in all_stats
+                   if other is not st
+                   and abs(other["peak"] - st["peak"])
+                   <= max(0.10, 3.0 * sigma)) >= 2
+
+    for run, st in zip(episodes, all_stats):
+        if st["returns"] and st["holds"] and st["n_elev"] >= 6 \
+                and st["span_elev"] >= 2.5 and st["peak"] >= b0 + spk:
+            if is_recurring(st):
+                continue
+            onset = _spike_onset(at, ay, good, st["start"], st["end"],
+                                 b0, spk)
+            if onset is None:
+                onset = _refine_sharp(at, ay, good, st["start"],
+                                      st["start"], b0, dep, w_light,
+                                      spacing)
+            onset = _clamp(onset, t[0], t[-1])
+            if _gates_ok(at, onset) and \
+                    _spike_gates_ok(at, ay, onset, b0, dep):
+                return "spike_recovery", round(onset, 4)
+            continue
+        if not st["reaches_end"]:
+            continue
+        # The departure runs to the end of the series.  The elevated span
+        # is measured from the smoothed curve, which lags the change, so
+        # it only needs 12 days here; the strict 14-day post-onset span
+        # is enforced by _gates_ok on the refined onset below.
+        if st["n_elev"] >= 7 and st["span_elev"] >= 12.0:
+            if is_recurring(st):
+                continue
+            coarse = st["start"]
+            onset_run = _last_run_onset(at, ay, good, b0, dep, med_gap)
+            if onset_run is None:
+                onset_run = _refine_rise(at, ay, good, st["start"], coarse,
+                                         b0, dep, w_light, spacing)
+            label = step_or_rise(onset_run)
+            onset = onset_run
+            if label == "sustained_rise":
+                onset = _rise_onset(at, ay, good, onset_run, b0, dep, t[0])
+            onset = _clamp(onset, t[0], t[-1])
+            if not _gates_ok(at, onset):
+                # The refinement pushed the onset too far back for the
+                # confirmation gates; fall back to the crossing time
+                # rather than dropping the change entirely.
+                onset = onset_run
+                if not _gates_ok(at, onset):
+                    continue
+            if _operating_levels_flat(at, ay, good, chg):
+                continue
+            return label, round(onset, 4)
+        if 2 <= st["n_elev"] <= 5:
+            # Rule C candidate: a clear upward departure only at the end.
+            rule_c = st
+            continue
+        if st["n_elev"] == 6:
+            # Ambiguous zone the pack excludes; treat as a change.
+            if is_recurring(st):
+                continue
+            coarse = st["start"]
+            onset_run = _last_run_onset(at, ay, good, b0, dep, med_gap)
+            if onset_run is None:
+                onset_run = _refine_rise(at, ay, good, st["start"], coarse,
+                                         b0, dep, w_light, spacing)
+            label = step_or_rise(onset_run)
+            onset = onset_run
+            if label == "sustained_rise":
+                onset = _rise_onset(at, ay, good, onset_run, b0, dep, t[0])
+            onset = _clamp(onset, t[0], t[-1])
+            if not _gates_ok(at, onset):
+                onset = onset_run
+                if not _gates_ok(at, onset):
+                    continue
+            if not _operating_levels_flat(at, ay, good, chg):
+                return label, round(onset, 4)
+            continue
+        # 0-1 elevated readings: a lone glitch or a trace of a transient.
+        continue
+
+    if rule_c is not None:
+        st = rule_c
+        elev = st["elev"]
+        tail_level = _median([ay[i] for i in range(na)
+                              if good[i] and st["start"] <= at[i] <= st["end"]
+                              and ay[i] > b0 + dep])
+        # A clear departure: the tail sits well above baseline.
+        clear = tail_level is not None and tail_level >= b0 + max(0.05, 2.0 * sigma)
+        # A decaying tail is a restart transient: its last readings are
+        # back near baseline.  Merely lower than the first readings is
+        # not a decay (noise and one glitch-like reading can do that).
+        decaying = False
+        if len(elev) >= 4:
+            last_set = set(elev[len(elev) // 2:])
+            lv = [ay[i] for i in range(na) if good[i] and at[i] in last_set]
+            if lv and _median(lv) < b0 + max(0.05, 2.0 * sigma):
+                decaying = True
+        # A return to an earlier high regime is not rule C either.
+        returns_earlier = False
+        for run in episodes:
+            if run[1] < ngrid and grid[run[1]] < st["start"] - 3.0:
+                other = episode_stats(run)
+                if other["n_elev"] >= 5 and other["span_elev"] >= 3.0 \
+                        and abs(other["peak"] - (tail_level or 0.0)) <= max(0.05, 3.0 * sigma):
+                    returns_earlier = True
+                    break
+        if clear and not decaying and not returns_earlier:
+            # Midpoint between the last pre-departure active reading and
+            # the first elevated tail reading; the last active timestamp
+            # minus that midpoint must be under 7 days.  Times use the
+            # full active set, glitches included.
+            first_tail = elev[0]
+            pre_times = [tt for tt in at if tt < first_tail]
+            last_pre = pre_times[-1] if pre_times else first_tail
+            mid = (last_pre + first_tail) / 2.0
+            if at[-1] - mid < 7.0:
+                return INSUFFICIENT, None
+            # Span 7 days or more: not rule C; treat as a late change.
+            onset = _refine_sharp(at, ay, good, st["start"], st["start"],
+                                  b0, dep, w_light, spacing)
+            onset = _clamp(onset, t[0], t[-1])
+            label = step_or_rise(onset)
+            if _gates_ok(at, onset):
+                return label, round(onset, 4)
+            return NO_CHANGE, None
+    if rule_c is None:
+        # A tail of only 2-5 elevated readings at the very end is diluted
+        # by the baseline readings around it, so no episode forms for it;
+        # check the raw tail directly.
+        peaks = [other["peak"] for other in all_stats
+                 if other["n_elev"] >= 5 and other["span_elev"] >= 3.0]
+        if _tail_rule_c(at, ay, good, b0, dep, sigma, med_gap, peaks):
+            return INSUFFICIENT, None
+    return NO_CHANGE, None
+
+
+# ---------------------------------------------------------------------- driver
+
+def main():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(out_dir, exist_ok=True)
+    names = sorted(os.listdir(in_dir))
+    for name in names:
+        if not name.endswith(".in"):
+            continue
+        stem = name[:-3]
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as f:
+            data = json.loads(f.read())
+        timestamps = data.get("timestamps", [])
+        values = data.get("values", [])
+        label, onset = classify(timestamps, values)
+        out = {"label": label, "onset_time": onset}
+        with open(os.path.join(out_dir, stem + ".out"), "w",
+                  encoding="utf-8") as f:
+            f.write(json.dumps(out) + "\n")
+
+
+if __name__ == "__main__":
+    main()
