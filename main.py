@@ -708,27 +708,32 @@ def _rise_onset(at, ay, good, coarse, b0, dep, t_first):
     after = [ay[i] for i in range(n)
              if good[i] and at[i] >= coarse][:3]
     if after and _median(after) > b0 + 3.0 * dep:
-        return coarse
+        return coarse, False
     pts = [(at[i], ay[i]) for i in range(n)
            if good[i] and coarse + 1.0 <= at[i] <= coarse + 16.0]
     if len(pts) < 5:
-        return coarse
+        return coarse, False
     npts = len(pts)
     mt = sum(p[0] for p in pts) / npts
     mv = sum(p[1] for p in pts) / npts
     num = sum((p[0] - mt) * (p[1] - mv) for p in pts)
     den = sum((p[0] - mt) ** 2 for p in pts)
     if den <= 0:
-        return coarse
+        return coarse, False
     rate = num / den
     if rate <= 1e-6:
-        return coarse
+        return coarse, False
     # The lag is dep / rate, but a noisy slope can inflate it without
     # bound; cap it at 20 days rather than stranding the onset in the
-    # pre-change noise.
-    lag = min(dep / rate, 20.0)
+    # pre-change noise.  When the cap binds, the back-projection is a
+    # constant displacement (coarse - 20), not a measurement: on a pure
+    # linear rise it lands 6-8 days early, so the caller must not let
+    # min() pick it over the hinge, which was already right (round-4
+    # review P1).  Report whether the cap bound alongside the onset.
+    raw_lag = dep / rate
+    lag = min(raw_lag, 20.0)
     onset = coarse - lag
-    return max(t_first, min(coarse, onset))
+    return max(t_first, min(coarse, onset)), raw_lag >= 20.0
 
 
 def _changepoint_onset(at, ay, good, b0, sigma):
@@ -1034,12 +1039,18 @@ def _baseline_two_platform(at, ay, good, sigma, t0, span):
     k = best[1]
     m1, _r1 = _side_stats(0, k)
     m2, _r2 = _side_stats(k, m)
-    if m2 - m1 >= 0.65:
-        # Depth guard (round-3 review P1-3): a first platform 0.65 dex
-        # or more below the second reads as a floor whatever its span
-        # -- the floor/step boundary is depth, not 10 days.  Costs a
-        # genuine early step of 0.65+ dex, which then reads as floor
-        # and is swallowed; the matrix below measures that trade.
+    if m2 - m1 >= 0.80:
+        # Depth guard (round-3 review P1-3, threshold reset round 4):
+        # a first platform 0.80 dex or more below the second reads as
+        # a floor whatever its span -- the floor/step boundary is
+        # depth, not 10 days.  0.65 killed the whole restart-step
+        # class (round-4 P0: 0.7-1.0 dex early steps all no_change);
+        # the round-4 sweep (pf3 192 + restart 96 + r3 + six suites)
+        # puts 0.80 at the matrix peak (pf3 149, restart 63/96,
+        # r3 35, six 207): 0.85 trades 7 matrix cases + 1 r3 case
+        # for 12 restart cases, a kind-averaged tie, so take the
+        # matrix peak as the reviewer recommends.  Costs a genuine
+        # early step of 0.80+ dex, which then reads as floor.
         return _median(yw[k:])
     if tw[k - 1] - tw[0] < 10.0:
         # First platform too short to be a confirmed step's pre-side:
@@ -1058,7 +1069,7 @@ def _raw_spike(at, ay, good, b0, dep, spk, sigma, med_gap):
     episode forms at all (C1-C5, op+spike).  The raw readings still
     show the spike, so scan them directly: a run of 2-5 good readings
     above the departure threshold, spanning at least half a day, whose
-    median sits at least 0.20 dex above baseline, with a rising phase
+    median sits at least 0.25 dex above baseline, with a rising phase
     (the peak is not the first reading, which excludes restart
     transients), with baseline readings before and after (a step never
     returns), and not recurring at the same level (operating blocks
@@ -1068,7 +1079,11 @@ def _raw_spike(at, ay, good, b0, dep, spk, sigma, med_gap):
     real short spike holds 0.5+ dex across all its readings.  The
     confirmation gates decide the rest; the post-onset elevation
     count is relaxed to 2 because a 2-reading spike cannot show 3
-    elevated readings.  Returns (label, onset) or None.
+    elevated readings.  The 0.25 bar (round 4 P2-1) sits above the
+    0.22 dex no-change bumps the reviewer probed: a 2-3 reading
+    bump at 0.22 dex is a transient, not a spike, while genuine
+    short spikes in every suite hold 0.5+ dex medians.  Returns
+    (label, onset) or None.
     """
     n = len(at)
     if n < 20:
@@ -1095,7 +1110,7 @@ def _raw_spike(at, ay, good, b0, dep, spk, sigma, med_gap):
             continue
         peak = max(ay[k] for k in range(a, b + 1))
         med = _median([ay[k] for k in range(a, b + 1)])
-        if med < b0 + max(0.20, spk):
+        if med < b0 + max(0.25, spk):
             continue
         cands.append((peak, med, a, b))
     if not cands:
@@ -1488,7 +1503,8 @@ def classify(t, v):
             label = step_or_rise(onset_run)
             onset = onset_run
             if label == "sustained_rise":
-                onset = _rise_onset(at, ay, good, onset_run, b0, dep, t[0])
+                onset, _lag_capped = _rise_onset(at, ay, good, onset_run,
+                                                 b0, dep, t[0])
                 # A linear rise's onset is where the level leaves the
                 # baseline, which the threshold crossing sees 20-35
                 # days late; the hinge finds it, but only when one
@@ -1514,7 +1530,12 @@ def classify(t, v):
                         # slightly accelerating rise its single-line fit
                         # passes the gate but lands late (E5/E6), while
                         # the back-extrapolation was already right.
-                        onset = min(tau, onset)
+                        # When the back-projection lag hit its 20-day cap it is a
+                        # constant displacement, not a measurement:
+                        # min() would pick it over the hinge on a
+                        # pure linear rise and land 6-8 days early
+                        # (round-4 review P1).  Trust the hinge alone.
+                        onset = (tau + onset) / 2.0 if _lag_capped else min(tau, onset)
             elif label == "step_stable":
                 # A preceding operating block can pull the run onset
                 # early: the block and the step merge into one run
@@ -1558,7 +1579,8 @@ def classify(t, v):
             label = step_or_rise(onset_run)
             onset = onset_run
             if label == "sustained_rise":
-                onset = _rise_onset(at, ay, good, onset_run, b0, dep, t[0])
+                onset, _lag_capped = _rise_onset(at, ay, good, onset_run,
+                                                 b0, dep, t[0])
                 # A linear rise's onset is where the level leaves the
                 # baseline, which the threshold crossing sees 20-35
                 # days late; the hinge finds it, but only when one
@@ -1584,7 +1606,12 @@ def classify(t, v):
                         # slightly accelerating rise its single-line fit
                         # passes the gate but lands late (E5/E6), while
                         # the back-extrapolation was already right.
-                        onset = min(tau, onset)
+                        # When the back-projection lag hit its 20-day cap it is a
+                        # constant displacement, not a measurement:
+                        # min() would pick it over the hinge on a
+                        # pure linear rise and land 6-8 days early
+                        # (round-4 review P1).  Trust the hinge alone.
+                        onset = (tau + onset) / 2.0 if _lag_capped else min(tau, onset)
             elif label == "step_stable":
                 onset = _ramp_onset(light, grid, st["start"], b0, dep,
                                     run[0], run[1], at, ay, good)
@@ -1683,7 +1710,13 @@ def main():
             data = json.loads(f.read())
         timestamps = data.get("timestamps", [])
         values = data.get("values", [])
-        label, onset = classify(timestamps, values)
+        if len(timestamps) != len(values):
+            # Out-of-spec input (the spec guarantees equal lengths):
+            # never crash without an output.  There is no series to
+            # judge, so insufficient_data is the honest label.
+            label, onset = "insufficient_data", None
+        else:
+            label, onset = classify(timestamps, values)
         out = {"label": label, "onset_time": onset}
         out_path = os.path.join(out_dir, stem + ".out")
         with open(out_path, "w", encoding="utf-8") as f:
