@@ -348,7 +348,7 @@ def _refine_sharp(at, ay, good, ep_start, coarse, b0, dep, w_light, spacing):
     return best_onset
 
 
-def _ramp_onset(light, grid, ep_start, b0, dep, run_lo, run_hi):
+def _ramp_onset(light, grid, ep_start, b0, dep, run_lo, run_hi, at, ay, good):
     """Onset of a finite ramp by 10%-90% extrapolation on the light curve.
 
     A sharp step crosses from 10% to 90% of its height within a couple
@@ -414,18 +414,69 @@ def _ramp_onset(light, grid, ep_start, b0, dep, run_lo, run_hi):
     # (RULES calls a ramp a rapid monotone transition, so a flat
     # middle third is not a ramp by definition.)
     if t90 - t10 >= 6.0:
-        thirds = []
-        for k in range(3):
-            lo_t = t10 + (t90 - t10) * k / 3.0
-            hi_t = t10 + (t90 - t10) * (k + 1) / 3.0
-            vals = [light[j] for j in range(len(grid))
-                    if light[j] is not None and lo_t <= grid[j] < hi_t]
-            thirds.append(vals)
-        if all(len(vv) >= 2 for vv in thirds):
-            meds = [_median(vv) for vv in thirds]
+        # Thirds on an interpolated series from the raw good readings,
+        # not on the light curve: across a data gap the light curve
+        # platforms (nearest-7 fallback), so a real ramp's middle third
+        # looks flat and the guard rejects it (D1/D5).  Linear
+        # interpolation between bracketing readings recovers the ramp's
+        # climb through the gap.  A sharp step with an operating block
+        # in front still has real readings at the intermediate level,
+        # so the guard keeps rejecting it; a pure step across a gap
+        # interpolates to an onset inside the gap, which the checker's
+        # adjacent-reading interval forgives.
+        pts = [(at[i], ay[i]) for i in range(len(at))
+               if good[i] and t10 <= at[i] <= t90]
+        # Only trust the interpolation when the climb is mostly
+        # observed: if one gap covers more than 80% of [t10, t90],
+        # the straight line across it invents a ramp where a sharp
+        # step may sit -- the whole transition hides inside the gap
+        # (s035: a 13.5-day gap in a 14.2-day window, pre-gap readings
+        # flat at baseline and post-gap flat at plateau).  Then fall
+        # back to the light-curve thirds, which reject, and the sharp
+        # split takes the midpoint the checker forgives.  Real ramps
+        # across gaps keep working: D1/D2/D3/D5 have their biggest
+        # gap at 31-70% of the window.
+        use_interp = False
+        if len(pts) >= 2:
+            gaps = [pts[i + 1][0] - pts[i][0] for i in range(len(pts) - 1)]
+            use_interp = max(gaps) <= 0.8 * (t90 - t10)
+        if use_interp:
+            xs = [p[0] for p in pts]
+
+            def _interp(q):
+                if q <= xs[0]:
+                    return pts[0][1]
+                if q >= xs[-1]:
+                    return pts[-1][1]
+                k = bisect_left(xs, q)
+                t0_, y0_ = pts[k - 1]
+                t1_, y1_ = pts[k]
+                if t1_ <= t0_:
+                    return y0_
+                return y0_ + (y1_ - y0_) * (q - t0_) / (t1_ - t0_)
+            meds = []
+            for k in range(3):
+                lo_t = t10 + (t90 - t10) * k / 3.0
+                hi_t = t10 + (t90 - t10) * (k + 1) / 3.0
+                samp = [_interp(lo_t + (hi_t - lo_t) * s / 8.0)
+                        for s in range(9)]
+                meds.append(_median(samp))
             if meds[1] - meds[0] < 0.1 * (hi - b0) or \
                     meds[2] - meds[1] < 0.1 * (hi - b0):
                 return None
+        else:
+            thirds = []
+            for k in range(3):
+                lo_t = t10 + (t90 - t10) * k / 3.0
+                hi_t = t10 + (t90 - t10) * (k + 1) / 3.0
+                vals = [light[j] for j in range(len(grid))
+                        if light[j] is not None and lo_t <= grid[j] < hi_t]
+                thirds.append(vals)
+            if all(len(vv) >= 2 for vv in thirds):
+                meds = [_median(vv) for vv in thirds]
+                if meds[1] - meds[0] < 0.1 * (hi - b0) or \
+                        meds[2] - meds[1] < 0.1 * (hi - b0):
+                    return None
     # Monotone between the crossings, up to a noise dip.
     tol = max(0.05, dep)
     for j in range(len(grid)):
@@ -478,9 +529,16 @@ def _tail_rule_c(at, ay, good, b0, dep, sigma, med_gap, peaks):
     # Clear departure: the tail level must sit well above baseline.
     # Individual readings are noisier than a smoothed curve, so the bar
     # is higher here than in the episode-based rule C (a 0.15 dex tail
-    # on a noisy flat series is just noise).
+    # on a noisy flat series is just noise).  The 0.14 floor keeps the
+    # reviewer's low-noise evidence (0.18-0.20 dex tails at sigma 0.02
+    # are 9-10 sigma and count); the 3-sigma slope is the v3 slope and
+    # keeps noisy-series tail noise from reading as a departure (seed
+    # s068: two tail readings 2.7/3.0 sigma above baseline fired the
+    # 2.5-sigma bar, but genuine C tails sit at 0.19-0.20 on the same
+    # noise -- 3 sigma threads the 0.155/0.194 gap, 4 sigma kills the
+    # genuine ones too).
     tail_level = _median([ay[i] for i in elev])
-    if tail_level < b0 + max(0.18, 3.0 * sigma):
+    if tail_level < b0 + max(0.14, 3.0 * sigma):
         return False
     if len(elev) >= 4:
         # A decaying tail is a restart transient: its last readings are
@@ -728,7 +786,11 @@ def _changepoint_onset(at, ay, good, b0, sigma):
         pu[i + 1] = pu[i] + ui
         ptu[i + 1] = ptu[i] + ti * ui
         pu2[i + 1] = pu2[i] + ui * ui
-    t_lo = at[0] + 0.10 * span
+    # The bound was 10% of the span; a rise starting inside the
+    # first 10% (A1/A3: onset at 4-6% of a 365-day span) was pinned to
+    # the bound.  The >=12-readings pre/post requirements still guard
+    # against latching onto early noise.
+    t_lo = at[0] + 0.02 * span
     t_hi = at[-1] - 14.0
     if t_hi <= t_lo:
         return None
@@ -970,11 +1032,135 @@ def _baseline_two_platform(at, ay, good, sigma, t0, span):
     if best is None:
         return None
     k = best[1]
+    m1, _r1 = _side_stats(0, k)
+    m2, _r2 = _side_stats(k, m)
+    if m2 - m1 >= 0.65:
+        # Depth guard (round-3 review P1-3): a first platform 0.65 dex
+        # or more below the second reads as a floor whatever its span
+        # -- the floor/step boundary is depth, not 10 days.  Costs a
+        # genuine early step of 0.65+ dex, which then reads as floor
+        # and is swallowed; the matrix below measures that trade.
+        return _median(yw[k:])
     if tw[k - 1] - tw[0] < 10.0:
         # First platform too short to be a confirmed step's pre-side:
         # a prefix floor; the baseline is the second platform.
         return _median(yw[k:])
     return _median(yw[:k])
+
+
+def _raw_spike(at, ay, good, b0, dep, spk, sigma, med_gap):
+    """A short spike the smoothed curve never shows, on raw readings.
+
+    A 2-5 reading spike can vanish from the light curve: the median
+    window (or its nearest-7 fallback) mixes the spike readings with
+    surrounding baseline readings, so the curve's peak lands at a
+    recurring operating level and is_recurring rejects it -- or no
+    episode forms at all (C1-C5, op+spike).  The raw readings still
+    show the spike, so scan them directly: a run of 2-5 good readings
+    above the departure threshold, spanning at least half a day, whose
+    median sits at least 0.20 dex above baseline, with a rising phase
+    (the peak is not the first reading, which excludes restart
+    transients), with baseline readings before and after (a step never
+    returns), and not recurring at the same level (operating blocks
+    do).  The amplitude bar is on the run median, not the peak: a
+    2-reading noise/transient bump clears the spk bar (0.12-0.20) on
+    its peak alone (seed no-change bumps reach 0.24 dex), while a
+    real short spike holds 0.5+ dex across all its readings.  The
+    confirmation gates decide the rest; the post-onset elevation
+    count is relaxed to 2 because a 2-reading spike cannot show 3
+    elevated readings.  Returns (label, onset) or None.
+    """
+    n = len(at)
+    if n < 20:
+        return None
+    runs = []
+    i = 0
+    while i < n:
+        if not (good[i] and ay[i] > b0 + dep):
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and good[j + 1] and ay[j + 1] > b0 + dep:
+            j += 1
+        runs.append((i, j))
+        i = j + 1
+    if not runs:
+        return None
+    cands = []
+    for (a, b) in runs:
+        cnt = b - a + 1
+        if cnt < 2 or cnt > 5:
+            continue
+        if at[b] - at[a] < 0.5:
+            continue
+        peak = max(ay[k] for k in range(a, b + 1))
+        med = _median([ay[k] for k in range(a, b + 1)])
+        if med < b0 + max(0.20, spk):
+            continue
+        cands.append((peak, med, a, b))
+    if not cands:
+        return None
+    cands.sort(key=lambda c: c[0], reverse=True)
+
+    def _recurs(med, self_run):
+        # Compare run medians, not peaks: operating blocks hold a
+        # steady level, so their medians cluster tightly while their
+        # peaks scatter by noise (one seed case's blocks peak 1.995 /
+        # 2.139 but sit at median 1.974-1.980).  One other run at the
+        # same level already marks a recurring level: a true spike is
+        # a one-off excursion.
+        for (a, b) in runs:
+            if (a, b) == self_run:
+                continue
+            if b - a + 1 < 2 or b - a + 1 > 5:
+                continue
+            if at[b] - at[a] >= 14.0:
+                continue
+            md = _median([ay[k] for k in range(a, b + 1)])
+            if abs(md - med) <= max(0.10, 3.0 * sigma):
+                return True
+        return False
+
+    for (peak, med, a, b) in cands:
+        # Rising phase: the peak is not the first reading, or the
+        # readings after the first stay near the peak (a flat-topped
+        # spike whose maximum happens to be its first reading by
+        # noise).  A restart transient decays well below its peak, so
+        # it still fails this test.
+        pk_i = max(range(a, b + 1), key=lambda k: ay[k])
+        if pk_i == a and max(ay[k] for k in range(a + 1, b + 1)) \
+                < peak - max(0.10, 3.0 * sigma):
+            continue
+        if _recurs(med, (a, b)):
+            continue
+        pre = [k for k in range(a) if good[k]]
+        if len(pre) < 6 or (pre and at[pre[-1]] - at[pre[0]] < 10.0):
+            continue
+        post = [ay[k] for k in range(b + 1, n)
+                if good[k] and at[k] <= at[b] + 14.0]
+        if len(post) < 3:
+            continue
+        if _median(post) > b0 + 0.5 * (peak - b0):
+            continue
+        onset = _spike_onset(at, ay, good, at[a] - 1.0, at[b], b0, peak)
+        if onset is None:
+            core = b0 + 0.5 * (peak - b0)
+            prev = None
+            for k in range(a - 1, -1, -1):
+                if good[k] and ay[k] <= core:
+                    prev = at[k]
+                    break
+            onset = (prev + at[a]) / 2.0 if prev is not None else at[a]
+        onset = _clamp(onset, at[0], at[-1])
+        if not _gates_ok(at, onset):
+            continue
+        up = sum(1 for k in range(n)
+                 if at[k] >= onset and good[k] and ay[k] > b0 + dep)
+        down = sum(1 for k in range(n)
+                   if at[k] >= onset and good[k] and ay[k] <= b0 + dep)
+        if up >= 2 and down >= 3:
+            return "spike_recovery", _clamp(round(onset, 4), at[0], at[-1])
+    return None
 
 
 def classify(t, v):
@@ -1307,12 +1493,28 @@ def classify(t, v):
                 # baseline, which the threshold crossing sees 20-35
                 # days late; the hinge finds it, but only when one
                 # line actually fits the climb (see _changepoint_onset).
-                cp = _changepoint_onset(at, ay, good, b0, sigma)
+                # The hinge pins its flat segment at the baseline, so
+                # when the rise starts inside the 20% baseline window
+                # the window median is inflated and the kink lands
+                # late (A1/A3).  Use the level of the first 5% of the
+                # span instead when it is lower -- those readings are
+                # pre-rise unless the rise starts in the first 5%,
+                # which the confirmation gates reject anyway.
+                _early = [ay[i] for i in range(na)
+                          if good[i]
+                          and at[i] <= at[0] + max(5.0, 0.05 * span)]
+                _b0h = _median(_early) if len(_early) >= 3 else b0
+                cp = _changepoint_onset(at, ay, good,
+                                        _b0h if _b0h < b0 else b0, sigma)
                 if cp is not None:
                     tau, post_sse, n_post = cp
                     if n_post > 0 and math.sqrt(post_sse / n_post) \
                             <= 1.5 * sigma:
-                        onset = tau
+                        # The hinge only pulls the onset earlier: on a
+                        # slightly accelerating rise its single-line fit
+                        # passes the gate but lands late (E5/E6), while
+                        # the back-extrapolation was already right.
+                        onset = min(tau, onset)
             elif label == "step_stable":
                 # A preceding operating block can pull the run onset
                 # early: the block and the step merge into one run
@@ -1324,7 +1526,7 @@ def classify(t, v):
                 # extrapolation first; it returns None for a sharp
                 # step and the sharp split is the fallback.
                 onset = _ramp_onset(light, grid, st["start"], b0, dep,
-                                    run[0], run[1])
+                                    run[0], run[1], at, ay, good)
                 if onset is None:
                     onset = _refine_sharp(at, ay, good, st["start"],
                                           onset_run, b0, dep, w_light,
@@ -1361,15 +1563,31 @@ def classify(t, v):
                 # baseline, which the threshold crossing sees 20-35
                 # days late; the hinge finds it, but only when one
                 # line actually fits the climb (see _changepoint_onset).
-                cp = _changepoint_onset(at, ay, good, b0, sigma)
+                # The hinge pins its flat segment at the baseline, so
+                # when the rise starts inside the 20% baseline window
+                # the window median is inflated and the kink lands
+                # late (A1/A3).  Use the level of the first 5% of the
+                # span instead when it is lower -- those readings are
+                # pre-rise unless the rise starts in the first 5%,
+                # which the confirmation gates reject anyway.
+                _early = [ay[i] for i in range(na)
+                          if good[i]
+                          and at[i] <= at[0] + max(5.0, 0.05 * span)]
+                _b0h = _median(_early) if len(_early) >= 3 else b0
+                cp = _changepoint_onset(at, ay, good,
+                                        _b0h if _b0h < b0 else b0, sigma)
                 if cp is not None:
                     tau, post_sse, n_post = cp
                     if n_post > 0 and math.sqrt(post_sse / n_post) \
                             <= 1.5 * sigma:
-                        onset = tau
+                        # The hinge only pulls the onset earlier: on a
+                        # slightly accelerating rise its single-line fit
+                        # passes the gate but lands late (E5/E6), while
+                        # the back-extrapolation was already right.
+                        onset = min(tau, onset)
             elif label == "step_stable":
                 onset = _ramp_onset(light, grid, st["start"], b0, dep,
-                                    run[0], run[1])
+                                    run[0], run[1], at, ay, good)
                 if onset is None:
                     onset = _refine_sharp(at, ay, good, st["start"],
                                           onset_run, b0, dep, w_light,
@@ -1436,6 +1654,13 @@ def classify(t, v):
     # path did not already return rule C -- an episode candidate that
     # failed its clear/decay/midpoint checks must not suppress the
     # independent raw-tail check.
+    # A short spike the smoothed curve never shows (2-5 raw readings
+    # diluted by the light median or never forming an episode) -- see
+    # _raw_spike.  Runs after the episode loop and rule C, so it cannot
+    # steal a tail departure (those fail its post gates).
+    raw = _raw_spike(at, ay, good, b0, dep, spk, sigma, med_gap)
+    if raw is not None:
+        return raw
     peaks = [other["peak"] for other in all_stats
              if other["n_elev"] >= 5 and other["span_elev"] >= 3.0]
     if _tail_rule_c(at, ay, good, b0, dep, sigma, med_gap, peaks):
